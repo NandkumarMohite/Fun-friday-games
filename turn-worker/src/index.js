@@ -1,3 +1,5 @@
+import JSON5 from "json5";
+
 const ALLOWED_LOCAL_ORIGINS = new Set([
   "http://localhost:8000",
   "http://127.0.0.1:8000"
@@ -21,6 +23,27 @@ function jsonResponse(body, status, headers) {
   });
 }
 
+function hasTurnRelay(iceServers, requireCredentials = false) {
+  return Array.isArray(iceServers) && iceServers.some(server => {
+    if (!server || typeof server !== "object") return false;
+    const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
+    return urls.some(value => typeof value === "string" && /^turns?:/i.test(value)) &&
+      (!requireCredentials || (typeof server.username === "string" && server.username.length > 0 &&
+        typeof server.credential === "string" && server.credential.length > 0));
+  });
+}
+
+function parseStoredIceServers(value) {
+  const text = value.trim();
+  if (text.startsWith("[")) return JSON5.parse(text);
+  const arrayStart = /\b(?:iceServers\s*[:=]|(?:const|let|var)\s+\w+\s*=)\s*\[/i.exec(text);
+  if (!arrayStart) throw new Error("No ICE servers array found.");
+  const start = arrayStart.index + arrayStart[0].lastIndexOf("[");
+  const end = text.lastIndexOf("]");
+  if (end < start) throw new Error("Incomplete ICE servers array.");
+  return JSON5.parse(text.slice(start, end + 1));
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
@@ -38,6 +61,19 @@ export default {
     const rate = await env.TURN_CREDENTIALS_LIMITER.limit({ key: clientIp });
     if (!rate.success) return jsonResponse({ error: "Too many credential requests. Try again shortly." }, 429, headers);
 
+    if (env.METERED_ICE_SERVERS !== undefined) {
+      let iceServers;
+      try {
+        iceServers = parseStoredIceServers(env.METERED_ICE_SERVERS);
+      } catch {
+        return jsonResponse({ error: "Stored TURN settings contain an invalid ICE servers array." }, 503, headers);
+      }
+      if (!hasTurnRelay(iceServers, true)) {
+        return jsonResponse({ error: "Stored TURN settings have no relay with credentials." }, 503, headers);
+      }
+      return jsonResponse({ iceServers }, 200, headers);
+    }
+
     const appName = env.METERED_APP_NAME;
     const apiKey = env.METERED_TURN_API_KEY;
     if (!appName || !apiKey || !/^[a-z0-9_-]+$/i.test(appName)) {
@@ -52,7 +88,18 @@ export default {
     } catch {
       return jsonResponse({ error: "TURN credential service is unavailable." }, 502, headers);
     }
-    if (!providerResponse.ok) return jsonResponse({ error: "TURN provider rejected the credential request." }, 502, headers);
+    if (!providerResponse.ok) {
+      console.error("TURN provider rejected the credential request.", { status: providerResponse.status });
+      if (providerResponse.status === 530) {
+        try {
+          const errorCode = (await providerResponse.text()).match(/\berror(?:\s+code)?\s*[:#]?\s*(1\d{3})\b/i)?.[1];
+          if (errorCode) console.error("TURN provider Cloudflare error code.", { errorCode });
+        } catch {
+          console.error("Could not read the TURN provider error response.");
+        }
+      }
+      return jsonResponse({ error: "TURN provider rejected the credential request." }, 502, headers);
+    }
 
     let iceServers;
     try {
@@ -60,11 +107,7 @@ export default {
     } catch {
       return jsonResponse({ error: "TURN provider returned an invalid response." }, 502, headers);
     }
-    const hasTurnRelay = Array.isArray(iceServers) && iceServers.some(server => {
-      const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
-      return urls.some(value => typeof value === "string" && /^turns?:/i.test(value));
-    });
-    if (!hasTurnRelay) return jsonResponse({ error: "TURN provider returned no relay servers." }, 502, headers);
+    if (!hasTurnRelay(iceServers)) return jsonResponse({ error: "TURN provider returned no relay servers." }, 502, headers);
 
     return jsonResponse({ iceServers }, 200, headers);
   }
